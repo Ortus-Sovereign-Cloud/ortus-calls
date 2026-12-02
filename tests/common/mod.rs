@@ -7,7 +7,6 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use ortus_core::config::Config;
 use ortus_core::files::{Files, S3Settings};
 use ortus_core::instance::{schemas, Instance};
 use ortus_core::runtime::block_on;
@@ -48,7 +47,8 @@ fn assemble(store: Arc<dyn AsyncStore>, files: Files) -> Arc<Instance> {
         0,
     ))
     .unwrap();
-    let config = Config::load(None, &|_| None).unwrap();
+    // Every app on: calls hand actions to the tasks app (off by default).
+    let config = ortus_core::instance::testing::every_app_on();
     let instance = Instance::assemble(config, store, Arc::new(files), apps, Keyring::for_tests());
     let chat: Arc<dyn ortus_core::interfaces::Chat> = Arc::new(FakeChat::default());
     instance.services.provide("chat", chat);

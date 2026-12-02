@@ -58,6 +58,19 @@ impl App for Calls {
         }]
     }
 
+    // The one media node of hosted Ortus serves every workspace.
+    fn hosted_tasks(&self) -> Vec<ortus_core::app::HostedTask> {
+        vec![ortus_core::app::HostedTask {
+            role: Role::Media,
+            name: "media",
+            run: node::run_hosted,
+        }]
+    }
+
+    fn provide(&self, instance: &Arc<Instance>, _services: &ortus_core::services::Services) {
+        node::opened(instance);
+    }
+
     // A person forgotten: their notes go; their part in calls is anonymous.
     fn forget_user<'a>(
         &'a self,

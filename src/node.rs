@@ -49,9 +49,105 @@ pub enum Command {
 /// signalling until told to stop.
 pub fn run(
     instance: Arc<Instance>,
-    mut stop: ortus_core::app::Stop,
+    stop: ortus_core::app::Stop,
 ) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
-    Box::pin(async move {
+    Box::pin(serve_node(Registry::One(instance), stop))
+}
+
+/// The hosted task: one media node for every workspace. It registers in
+/// each open workspace (as it opens, and on every beat), so each one's
+/// calls find it; calls are kept apart by their random ids, and only a
+/// workspace's own web node, holding the node's token, reaches it.
+pub fn run_hosted(
+    _finder: Arc<dyn ortus_core::app::Finder>,
+    stop: ortus_core::app::Stop,
+) -> ortus_core::storage::BoxFuture<'static, Result<(), String>> {
+    Box::pin(serve_node(Registry::Many, stop))
+}
+
+/// The workspaces opened in this program (hosted Ortus), noted as each
+/// opens; the hosted media node registers in those still open.
+static OPENED: Mutex<Vec<Weak<Instance>>> = Mutex::new(Vec::new());
+
+/// The hosted node, once it runs: what a workspace that opens later
+/// registers.
+static HOSTED: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
+
+/// What a media node puts in `calls_nodes`.
+#[derive(Clone)]
+struct Node {
+    id: String,
+    signal: String,
+    token: String,
+    turn: Option<String>,
+}
+
+/// Where a node registers: its installation, or every open workspace.
+enum Registry {
+    One(Arc<Instance>),
+    Many,
+}
+
+/// Called as each installation opens (the app's `provide`): noted for
+/// the hosted node, and registered at once when it runs.
+pub(crate) fn opened(instance: &Arc<Instance>) {
+    {
+        let mut all = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() > 0);
+        all.push(Arc::downgrade(instance));
+    }
+    if let (Some(node), Ok(handle)) = (HOSTED.get(), tokio::runtime::Handle::try_current()) {
+        let (node, instance) = (node.clone(), Arc::clone(instance));
+        handle.spawn(async move {
+            let _ = beat_in(&instance, &node).await;
+        });
+    }
+}
+
+/// Marks `node` alive in `instance`, adding it there first if it is not.
+async fn beat_in(instance: &Instance, node: &Node) -> Result<(), String> {
+    let s = instance.store.as_ref();
+    let updated = s
+        .execute(
+            "UPDATE calls_nodes SET seen_at = $1 WHERE id = $2",
+            &[store::now().into(), node.id.as_str().into()],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if updated == 0 {
+        let sealed = instance.keys.seal(node.token.as_bytes());
+        s.execute(
+            "INSERT INTO calls_nodes (id, signal, token_sealed, seen_at, turn) VALUES ($1, $2, $3, $4, $5)",
+            &[
+                node.id.as_str().into(),
+                node.signal.as_str().into(),
+                sealed.into(),
+                store::now().into(),
+                node.turn.clone().into(),
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+impl Registry {
+    fn instances(&self) -> Vec<Arc<Instance>> {
+        match self {
+            Registry::One(instance) => vec![Arc::clone(instance)],
+            Registry::Many => OPENED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect(),
+        }
+    }
+}
+
+async fn serve_node(registry: Registry, mut stop: ortus_core::app::Stop) -> Result<(), String> {
+    {
         let listen = std::env::var("ORTUS_MEDIA_LISTEN").unwrap_or_else(|_| "0.0.0.0:40000".into());
         let socket = UdpSocket::bind(&listen).map_err(|e| format!("media on {listen}: {e}"))?;
         let local = socket.local_addr().map_err(|e| e.to_string())?;
@@ -123,26 +219,29 @@ pub fn run(
             }
             _ => None,
         };
-        let s = instance.store.as_ref();
-        let sealed = instance.keys.seal(token.as_bytes());
-        s.execute(
-            "INSERT INTO calls_nodes (id, signal, token_sealed, seen_at, turn) VALUES ($1, $2, $3, $4, $5)",
-            &[
-                id.as_str().into(),
-                signal_url.as_str().into(),
-                sealed.into(),
-                store::now().into(),
-                turn_url.into(),
-            ],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let node = Node {
+            id: id.clone(),
+            signal: signal_url.clone(),
+            token: token.clone(),
+            turn: turn_url,
+        };
+        if let Registry::One(instance) = &registry {
+            // An installation of its own: it must take the node, or calls
+            // cannot work.
+            beat_in(instance, &node).await?;
+        } else {
+            let _ = HOSTED.set(node.clone());
+        }
         let mut beat = tokio::time::interval(Duration::from_secs(10));
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
                 _ = beat.tick() => {
-                    let _ = s.execute("UPDATE calls_nodes SET seen_at = $1 WHERE id = $2", &[store::now().into(), id.as_str().into()]).await;
+                    for instance in registry.instances() {
+                        if let Err(e) = beat_in(&instance, &node).await {
+                            eprintln!("ortus: calls: registering the media node: {e}");
+                        }
+                    }
                 }
                 accepted = signal.accept() => {
                     if let Ok((conn, _)) = accepted {
@@ -154,14 +253,17 @@ pub fn run(
             }
         }
         running.store(false, std::sync::atomic::Ordering::SeqCst);
-        let _ = s
-            .execute(
-                "DELETE FROM calls_nodes WHERE id = $1",
-                &[id.as_str().into()],
-            )
-            .await;
+        for instance in registry.instances() {
+            let _ = instance
+                .store
+                .execute(
+                    "DELETE FROM calls_nodes WHERE id = $1",
+                    &[id.as_str().into()],
+                )
+                .await;
+        }
         Ok(())
-    })
+    }
 }
 
 /// The address browsers send media to.
