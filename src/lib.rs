@@ -95,7 +95,8 @@ impl App for Calls {
     }
 
     fn periodic(&self) -> Vec<(&'static str, i64)> {
-        vec![(SWEEP_JOB, 10_000)]
+        // At most once a minute (the core runs nothing more often).
+        vec![(SWEEP_JOB, 60_000)]
     }
 
     fn outside_jobs(&self, instance: &Arc<Instance>) -> Vec<OutsideJobKind> {
@@ -114,6 +115,19 @@ impl App for Calls {
 /// node has gone end.
 pub async fn sweep(instance: &Instance) -> Result<(), String> {
     let s = instance.store.as_ref();
+    // The workspace's plan: a call ends when its time is up (everyone in
+    // it then leaves, below).
+    if let Some(minutes) = instance.limits().call_minutes {
+        s.execute(
+            "UPDATE calls_calls SET ended_at = $1 WHERE ended_at IS NULL AND started_at <= $2",
+            &[
+                store::now().into(),
+                (store::now() - minutes * 60_000).into(),
+            ],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     let stale = store::now() - store::STALE_MS;
     let rows = s
         .query("SELECT s.id, s.call FROM calls_sessions s JOIN calls_calls c ON c.id = s.call WHERE s.left_at IS NULL AND (s.seen_at <= $1 OR c.ended_at IS NOT NULL) LIMIT 500", &[stale.into()])

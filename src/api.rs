@@ -173,8 +173,19 @@ async fn join(
         .first()
         .and_then(|r| r.int(0))
         .unwrap_or(0);
-    if !started && present >= store::MAX_PEOPLE as i64 {
-        return Err(ApiError::conflict("The call is full."));
+    // The workspace's plan may allow fewer than the media node takes.
+    let most = instance
+        .limits()
+        .call_people
+        .map_or(store::MAX_PEOPLE as i64, |n| {
+            n.min(store::MAX_PEOPLE as i64)
+        });
+    if !started && present >= most {
+        return Err(ApiError {
+            status: 409,
+            code: "call_full",
+            message: format!("The call is full: {most} people at most."),
+        });
     }
     // One person takes at most three places (a laptop, a phone, a tablet),
     // so nobody fills a call alone.
