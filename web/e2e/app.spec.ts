@@ -16,7 +16,7 @@ for (const [code, texts, dir] of [["en", en, "ltr"], ["pl", pl, "ltr"], ["uk", u
     await page.addInitScript((c) => localStorage.setItem("ortus.locale", c), code);
     await page.goto(`/calls?room=lang-${code}`);
     const screen = page.locator("ortus-call");
-    await expect(screen.getByRole("button", { name: texts.startCall as string })).toBeVisible();
+    await expect(screen.getByRole("button", { name: texts.joinNow as string, exact: true })).toBeVisible();
     await expect(screen.getByRole("link", { name: texts.backToChannel as string })).toBeVisible();
     await expect(page.locator("html")).toHaveAttribute("dir", dir);
     expect(errors).toEqual([]);

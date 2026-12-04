@@ -7,7 +7,7 @@ test("the calls page lists a call going on, to join", async ({ page, browser }) 
   const room = `bridge-check-${Date.now()}`;
   // Olena starts a call in the room.
   await page.goto(`/calls?room=${room}`);
-  await page.locator("ortus-call").getByRole("button", { name: en.startCall }).click();
+  await page.locator("ortus-call").getByRole("button", { name: en.joinNow }).click();
   await expect(page.locator("ortus-call").getByRole("button", { name: en.leave })).toBeVisible();
 
   // The calls page, in another tab of hers: the call is happening now.

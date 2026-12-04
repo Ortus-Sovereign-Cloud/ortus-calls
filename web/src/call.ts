@@ -10,7 +10,10 @@
 // this side answers. Remote tracks arrive with the sender's session as
 // their stream id and the sender's own mid as their track id.
 import { ApiError, LitElement, LocalizeController, call, css, customElement, html, nothing, state, type TemplateResult } from "ortus-kit";
+import "./chat.js";
 import { t } from "./i18n.js";
+import { icons, type JoinRequest } from "./lobby.js";
+import { SPEAKING, analyse, cameraConstraints, canChooseSpeaker, clock, loudness, streamOf, timeOfDay, type Devices } from "./media.js";
 
 interface SessionInfo {
   session: string;
@@ -54,12 +57,20 @@ interface Remote {
   tracks: Map<string, MediaStreamTrack>;
 }
 
-const TONES = ["#A9B6FF", "#F5B57A", "#6FE0D5", "#C6F06B", "#FF9A92", "#DDE3F8"];
+/** An event of the calendar whose call is this room's. */
+interface RoomEvent {
+  summary: string;
+  start: number;
+  end: number | null;
+  call?: string | null;
+  cancelled?: boolean;
+}
 
+/** One of six tones for a person's initials, the same each time (classes t0–t5). */
 function tone(text: string): string {
   let h = 0;
   for (const c of text) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return TONES[h % TONES.length]!;
+  return `t${h % 6}`;
 }
 
 
@@ -67,74 +78,90 @@ function tone(text: string): string {
 export class WebCall extends LitElement {
   static override styles = css`
     :host {
-      display: flex;
-      flex-direction: column;
-      min-block-size: var(--ortus-screen, 100vh);
-      background: var(--ortus-bg, #07080c);
+      display: block;
       color: var(--ortus-text, #eceef3);
       font-size: 15px;
     }
+    /* In a call the room takes the whole screen it gets: the stage, the
+       people under it and the controls, with a panel beside them. */
+    .call {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+      grid-template-areas: "head" "stage" "strip" "msg" "controls";
+      gap: 12px;
+      block-size: var(--ortus-screen, 100vh);
+      padding: 16px;
+      box-sizing: border-box;
+      background: var(--ortus-bg-rail, #07080c);
+    }
+    .call.with-panel {
+      grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+      grid-template-areas: "head panel" "stage panel" "strip panel" "msg panel" "controls panel";
+    }
     header {
+      grid-area: head;
       display: flex;
-      align-items: center;
-      gap: 14px;
-      padding-block: 14px;
-      padding-inline: 24px;
       flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      min-inline-size: 0;
     }
     header a {
+      flex: none;
       inline-size: 40px;
       block-size: 40px;
+      margin-inline-start: -8px;
       border-radius: 12px;
       display: flex;
       align-items: center;
       justify-content: center;
       color: inherit;
     }
+    header a:hover {
+      background: var(--ortus-hover, #1e2230);
+    }
     header a:dir(rtl) svg {
       transform: scaleX(-1);
     }
-    header strong {
+    h1 {
+      margin: 0;
+      min-inline-size: 0;
+      font-size: 17px;
       font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .timer {
+      font-size: 13px;
+      color: var(--ortus-text-2, #c3c8d4);
+      font-variant-numeric: tabular-nums;
     }
     .count {
+      margin-inline-start: auto;
       font-size: 13px;
       color: var(--ortus-text-3, #9198a8);
     }
-    .body {
-      flex: 1;
-      display: flex;
-      flex-wrap: wrap;
-      gap: 16px;
-      padding-block: 0 16px;
-      padding-inline: 24px;
-    }
     section.stage {
-      flex: 999 1 560px;
+      grid-area: stage;
+      position: relative;
       min-inline-size: 0;
-      border-radius: 20px;
-      background: #11131a;
-      border: 1px solid #1e2129;
+      min-block-size: 0;
+      border-radius: 16px;
+      background: var(--ortus-surface, #11131a);
+      border: 1px solid var(--ortus-line, #1e2129);
       overflow: hidden;
       display: flex;
       flex-direction: column;
     }
-    .stage-head {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      padding-block: 14px;
-      padding-inline: 20px;
-      border-block-end: 1px solid #1e2129;
-      font-weight: 500;
-    }
     .stage-body {
       flex: 1;
+      min-block-size: 0;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 20px;
-      min-block-size: 360px;
+      padding: 12px;
     }
     .stage-body video {
       max-inline-size: 100%;
@@ -142,42 +169,64 @@ export class WebCall extends LitElement {
       border-radius: 12px;
       background: #000;
     }
-    .empty {
-      text-align: center;
-      color: var(--ortus-text-3, #9198a8);
+    .stage-body video.camera {
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: contain;
+      background: transparent;
     }
-    .empty strong {
-      display: block;
-      color: var(--ortus-text, #eceef3);
-      font-weight: 500;
-      margin-block-end: 6px;
+    .stage-label {
+      position: absolute;
+      inset-block-start: 12px;
+      inset-inline-start: 12px;
+      z-index: 1;
+      max-inline-size: calc(100% - 24px);
+      padding-block: 6px;
+      padding-inline: 10px;
+      box-sizing: border-box;
+      border-radius: 8px;
+      background: rgba(10, 11, 16, 0.78);
+      font-size: 13px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
-    aside {
-      flex: 1 1 300px;
-      max-inline-size: 360px;
+    .stage-doc {
+      flex: 1;
+      min-block-size: 0;
+      overflow: auto;
+      display: flex;
+      padding-block-start: 48px;
+    }
+    .stage-doc ortus-docs-editor {
+      flex: 1;
+    }
+    ul.strip {
+      grid-area: strip;
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .tile,
+    .more {
+      position: relative;
+      box-sizing: border-box;
+      block-size: 96px;
+      border-radius: 12px;
+      background: var(--ortus-surface-3, #161a26);
+      border: 1px solid var(--ortus-line, #1e2129);
+      overflow: hidden;
       display: flex;
       flex-direction: column;
-      gap: 16px;
-    }
-    .tiles {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 12px;
-    }
-    .tile {
-      position: relative;
-      block-size: 112px;
-      border-radius: 16px;
-      background: #13151c;
-      border: 1px solid #1e2129;
-      display: flex;
       align-items: center;
       justify-content: center;
-      overflow: hidden;
+      gap: 6px;
     }
     .tile.speaking {
-      border-color: transparent;
-      box-shadow: 0 0 0 2px var(--ortus-accent, #8ea2ff);
+      border: 2px solid var(--ortus-teal, #4fd1c5);
     }
     .tile video {
       position: absolute;
@@ -186,40 +235,58 @@ export class WebCall extends LitElement {
       block-size: 100%;
       object-fit: cover;
     }
-    .avatar {
-      inline-size: 48px;
-      block-size: 48px;
-      margin-block-end: 14px;
-      border-radius: 16px;
-      color: #0a0b10;
-      font-weight: 700;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .name,
-    .state {
+    .tile.video .label {
       position: absolute;
-      inset-block-end: 10px;
-      font-size: 13px;
-      text-shadow: 0 1px 2px #000;
+      inset-block-end: 6px;
+      inset-inline: 8px;
+      padding-block: 2px;
+      padding-inline: 6px;
+      border-radius: 6px;
+      background: rgba(10, 11, 16, 0.72);
     }
-    .name {
-      inset-inline-start: 12px;
-      max-inline-size: calc(100% - 84px);
+    .avatar {
+      --avatar-bg: #a9b6ff;
+      --avatar-fg: #0a0b10;
+    }
+    .avatar.t1 {
+      --avatar-bg: #f5b57a;
+    }
+    .avatar.t2 {
+      --avatar-bg: #6fe0d5;
+    }
+    .avatar.t3 {
+      --avatar-bg: #c6f06b;
+    }
+    .avatar.t4 {
+      --avatar-bg: #ff9a92;
+    }
+    .avatar.t5 {
+      --avatar-bg: #dde3f8;
+    }
+    .label {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      max-inline-size: calc(100% - 16px);
+      font-size: 12px;
+      line-height: 1.3;
+    }
+    .label .name {
+      max-inline-size: 100%;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-weight: 500;
     }
-    .state {
-      inset-inline-end: 12px;
-      color: var(--ortus-text-3, #9198a8);
+    .label .state {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--ortus-text-2, #c3c8d4);
     }
     .hand {
       position: absolute;
-      inset-block-start: 8px;
-      inset-inline-end: 10px;
+      inset-block-start: 6px;
+      inset-inline-end: 6px;
       inline-size: 26px;
       block-size: 26px;
       border-radius: 8px;
@@ -229,77 +296,181 @@ export class WebCall extends LitElement {
       align-items: center;
       justify-content: center;
     }
-    .controls {
-      display: flex;
-      justify-content: center;
-      padding-block: 0 24px;
-      padding-inline: 24px;
-    }
-    .bar {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      padding: 8px;
-      border-radius: 20px;
-      background: #171a23;
-      border: 1px solid #2a2e3a;
-    }
-    .bar button,
-    .join button {
-      block-size: 44px;
-      padding-inline: 20px;
-      border-radius: 14px;
-      border: 0;
-      background: #1e2230;
+    .more {
+      inline-size: 100%;
       color: inherit;
-      font: 500 14px inherit;
+      font: 600 14px var(--ortus-font, system-ui, sans-serif);
       cursor: pointer;
     }
-    .bar button[aria-pressed="true"] {
-      background: #2b3146;
-    }
-    .bar button.leave,
-    .join button {
-      background: #ff7a6e;
-      color: #0a0b10;
-      font-weight: 600;
-      padding-inline: 22px;
-    }
-    .join {
-      flex: 1;
+    .msg {
+      grid-area: msg;
       display: flex;
       flex-direction: column;
+      gap: 4px;
+    }
+    .msg:empty {
+      display: none;
+    }
+    .controls {
+      grid-area: controls;
+      justify-self: center;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      max-inline-size: 100%;
+      box-sizing: border-box;
+      padding: 10px;
+      border-radius: 22px;
+      background: var(--ortus-glass, rgba(28, 31, 44, 0.72));
+      border: 1px solid var(--ortus-glass-line, rgba(255, 255, 255, 0.08));
+      box-shadow: var(--ortus-glass-shadow, inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 16px 40px rgba(0, 0, 0, 0.5));
+      backdrop-filter: blur(16px);
+    }
+    .controls button {
+      position: relative;
+      min-inline-size: 48px;
+      block-size: 48px;
+      padding-inline: 12px;
+      border-radius: 14px;
+      border: 0;
+      background: #262a36;
+      color: inherit;
+      display: flex;
       align-items: center;
       justify-content: center;
-      gap: 16px;
+      gap: 6px;
+      font: 500 14px var(--ortus-font, system-ui, sans-serif);
+      cursor: pointer;
+      transition: background calc(120ms * var(--ortus-motion, 1));
     }
-    .join button {
-      background: var(--ortus-accent, #8ea2ff);
+    .controls button:hover {
+      background: #2f3442;
+    }
+    .controls button[aria-pressed="true"],
+    .controls button.on {
+      background: var(--ortus-accent-soft, rgba(142, 162, 255, 0.2));
+      color: #dfe5ff;
+    }
+    .controls button.is-off {
+      background: color-mix(in srgb, var(--ortus-red, #ff7a6e) 22%, #262a36);
+    }
+    .controls button.leave {
+      padding-inline: 18px;
+      background: var(--ortus-red, #ff7a6e);
+      color: #1a0705;
+      font-weight: 600;
+    }
+    .controls .badge {
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    button:focus-visible,
+    a:focus-visible,
+    .input:focus-visible {
+      outline: 2px solid var(--ortus-accent, #8ea2ff);
+      outline-offset: 2px;
+    }
+    aside.panel {
+      grid-area: panel;
+      margin-block: -16px;
+      margin-inline-end: -16px;
+      min-block-size: 0;
+      background: var(--ortus-surface-sunk, #0f1117);
+      border-inline-start: 1px solid var(--ortus-line-soft, #1a1c24);
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-block: 10px 6px;
+      padding-inline: 18px 8px;
+    }
+    .panel-head h2 {
+      flex: 1;
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .panel-head button {
+      inline-size: 44px;
+      block-size: 44px;
+      border-radius: 10px;
+      border: 0;
+      background: none;
+      color: var(--ortus-text-2, #c3c8d4);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .panel-head button:hover {
+      background: var(--ortus-hover, #1e2230);
+    }
+    ul.people {
+      margin: 0;
+      padding-block: 0 12px;
+      padding-inline: 10px;
+      list-style: none;
+      overflow-y: auto;
+    }
+    ul.people li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-block-size: 48px;
+      padding-inline: 8px;
+      border-radius: 10px;
+    }
+    ul.people .who {
+      flex: 1;
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 14px;
+    }
+    ul.people .flags {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 4px;
+    }
+    ul.people .flag {
+      padding-block: 2px;
+      padding-inline: 8px;
+      border-radius: 999px;
+      background: #1e2230;
+      color: var(--ortus-text-2, #c3c8d4);
+      font-size: 12px;
+    }
+    ul.people .flag.hand {
+      position: static;
+      inline-size: auto;
+      block-size: auto;
+      background: #f5b57a;
+      color: #0a0b10;
     }
     .note {
+      margin: 0;
       color: var(--ortus-text-3, #9198a8);
       font-size: 14px;
     }
     .error {
+      margin: 0;
       color: #ff9a92;
     }
     audio {
       display: none;
     }
-    .stage-doc {
-      flex: 1;
-      min-block-size: 480px;
-      display: flex;
-    }
-    .stage-doc ortus-docs-editor {
-      flex: 1;
-    }
     .notes {
       flex: 1;
-      padding: 20px;
-      border-radius: 18px;
-      background: #11131a;
-      border: 1px solid #1e2129;
+      min-block-size: 0;
+      overflow-y: auto;
+      padding-block: 0 18px;
+      padding-inline: 18px;
       display: flex;
       flex-direction: column;
       gap: 12px;
@@ -321,18 +492,18 @@ export class WebCall extends LitElement {
     }
     .input {
       inline-size: 100%;
+      min-block-size: 40px;
       box-sizing: border-box;
       padding-block: 8px;
       padding-inline: 10px;
       border-radius: 10px;
-      border: 1px solid #2a2e3a;
-      background: #0d0f15;
+      border: 1px solid var(--ortus-line-input, #333846);
+      background: var(--ortus-field, #0d0f15);
       color: inherit;
       font: inherit;
       font-size: 14px;
     }
     .actions {
-      margin-block-start: auto;
       padding-block: 14px;
       padding-inline: 16px;
       border-radius: 14px;
@@ -343,6 +514,7 @@ export class WebCall extends LitElement {
       gap: 8px;
     }
     .actions .label {
+      display: block;
       font-size: 13px;
       font-weight: 500;
       color: var(--ortus-text-3, #9198a8);
@@ -361,7 +533,7 @@ export class WebCall extends LitElement {
     }
     form.action .add {
       grid-column: 1 / -1;
-      block-size: 34px;
+      block-size: 40px;
       border-radius: 10px;
       border: 0;
       background: #1e2230;
@@ -398,77 +570,68 @@ export class WebCall extends LitElement {
       background: none;
       color: var(--ortus-text-3, #9198a8);
     }
-    /* A phone: the call fills the screen above the shell's bar; the stage
-       and the people scroll between the header and the controls, which
-       stay at the bottom within reach. */
+    /* A phone: the call fills the screen above the shell's bar, the
+       controls at the bottom within reach; a panel takes the place of the
+       stage and the people while it is open. */
     @media (max-width: 720px) {
-      :host {
-        block-size: var(--ortus-screen, 100dvh);
-        min-block-size: 0;
+      .call,
+      .call.with-panel {
+        gap: 8px;
+        padding-block: 4px 8px;
+        padding-inline: 12px;
+      }
+      .call {
+        grid-template-rows: auto minmax(160px, 1fr) auto auto auto;
+      }
+      .call.with-panel {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: auto minmax(0, 1fr) auto auto;
+        grid-template-areas: "head" "panel" "msg" "controls";
+      }
+      .call.with-panel section.stage,
+      .call.with-panel ul.strip {
+        display: none;
       }
       header {
-        padding-block: 8px;
-        padding-inline: 8px 16px;
+        flex-wrap: nowrap;
         gap: 8px;
       }
       header a {
         inline-size: 44px;
         block-size: 44px;
       }
-      header strong {
+      h1 {
         flex: 1;
-        min-inline-size: 0;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
       }
-      .body {
-        flex: 1 1 0;
-        min-block-size: 0;
-        overflow-y: auto;
-        flex-direction: column;
-        flex-wrap: nowrap;
-        gap: 12px;
-        padding-block: 0 12px;
-        padding-inline: 12px;
+      .count {
+        display: none;
       }
-      section.stage {
-        flex: none;
+      ul.strip {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
       }
-      .stage-head {
-        padding-block: 10px;
-        padding-inline: 14px;
+      .tile,
+      .more {
+        block-size: 80px;
       }
-      .stage-body {
-        padding: 12px;
-        min-block-size: 200px;
-      }
-      .stage-doc {
-        min-block-size: 360px;
-      }
-      aside {
-        flex: none;
-        max-inline-size: none;
-      }
-      .tile {
-        block-size: 120px;
+      aside.panel {
+        margin: 0;
+        border: 1px solid var(--ortus-line, #1e2129);
+        border-radius: 16px;
       }
       .controls {
-        padding-block: 8px 12px;
-        padding-inline: 12px;
-      }
-      .bar {
-        flex: 1;
-        justify-content: center;
+        justify-self: stretch;
         gap: 6px;
         padding: 6px;
+        border-radius: 20px;
       }
-      .bar button {
+      .controls button {
+        min-inline-size: 44px;
+        block-size: 44px;
+        padding-inline: 8px;
+      }
+      .controls button.leave {
         flex: 1 1 auto;
-        padding-inline: 12px;
-      }
-      .bar button.leave {
-        padding-inline: 16px;
       }
       .input {
         min-block-size: 44px;
@@ -488,6 +651,16 @@ export class WebCall extends LitElement {
   private localize = new LocalizeController(this);
   @state() private room = "";
   @state() private name = "";
+  @state() private kind = "";
+  /** The room is known (its first answer came). */
+  @state() private known = false;
+  @state() private event: RoomEvent | null = null;
+  /** The panel beside the stage. */
+  @state() private panel: "chat" | "people" | "notes" | null = null;
+  /** Who spoke last (the stage shows them when nothing is shared). */
+  @state() private lastSpeaker = "";
+  /** The devices chosen in the lobby. */
+  private devices: Devices = { camera: "", microphone: "", speaker: "" };
   @state() private info: CallInfo | null = null;
   /** An end-to-end room: calls are not end to end yet, so none there. */
   @state() private sealed = false;
@@ -509,6 +682,14 @@ export class WebCall extends LitElement {
   private opener: HTMLElement | null = null;
 
   override updated(): void {
+    this.tick();
+    // The call plays on the speaker chosen in the lobby, where the browser can.
+    if (canChooseSpeaker && this.devices.speaker) {
+      for (const a of this.renderRoot.querySelectorAll("audio")) {
+        const el = a as HTMLAudioElement & { sinkId: string; setSinkId(id: string): Promise<void> };
+        if (el.sinkId !== this.devices.speaker) void el.setSinkId(this.devices.speaker).catch(() => undefined);
+      }
+    }
     // The dialog opens as a modal: focus moves into it and Escape closes
     // it; once it is gone, focus goes back to the button that opened it.
     const d = this.renderRoot.querySelector<HTMLDialogElement>("dialog.modal");
@@ -538,8 +719,12 @@ export class WebCall extends LitElement {
     this.room = new URLSearchParams(location.search).get("room") ?? "";
     void this.load();
     this.timers.push(window.setInterval(() => void this.load(), 3000));
+    this.timers.push(window.setInterval(this.tick, 1000));
     call<{ apps: { id: string }[] }>("GET", "/apps")
-      .then((r) => (this.docsInstalled = r.apps.some((a) => a.id === "docs")))
+      .then((r) => {
+        this.docsInstalled = r.apps.some((a) => a.id === "docs");
+        if (r.apps.some((a) => a.id === "calendar")) void this.findEvent();
+      })
       .catch(() => undefined);
     window.addEventListener("pagehide", this.gone);
     window.addEventListener("pageshow", this.back);
@@ -573,14 +758,39 @@ export class WebCall extends LitElement {
     this.hangUp();
   }
 
+  /** The call's elapsed time, written straight to the header each second. */
+  private readonly tick = (): void => {
+    const el = this.renderRoot?.querySelector<HTMLElement>(".timer");
+    if (!el || !this.info) return;
+    const text = clock(Date.now() - this.info.startedAt);
+    if (el.textContent === text) return;
+    el.textContent = text;
+    el.setAttribute("aria-label", t(this.localize, "elapsed", { time: text }));
+  };
+
+  /**
+   * The event this room is the call of (the calendar makes a private room
+   * for an event with a call): its title and time, for the lobby. The
+   * calendar may be off or fail; then the room's name is enough.
+   */
+  private async findEvent(): Promise<void> {
+    const now = Date.now();
+    const r = await call<{ events: RoomEvent[] }>("GET", `/calendar/events?from=${now - 12 * 3_600_000}&to=${now + 12 * 3_600_000}`).catch(() => null);
+    const ours = new Set([`/calls?room=${this.room}`, `/calls?room=${encodeURIComponent(this.room)}`]);
+    const found = (r?.events ?? []).filter((e) => e.call && ours.has(e.call) && !e.cancelled).sort((a, b) => Math.abs(a.start - now) - Math.abs(b.start - now))[0];
+    if (found) this.event = found;
+  }
+
   private async load(): Promise<void> {
     if (!this.room) return;
     // An answer to a poll sent before joining knows nothing of the session.
     const asked = this.session;
     try {
-      const r = await call<{ call: CallInfo | null; name: string; encrypted: boolean }>("GET", `/calls/rooms/${encodeURIComponent(this.room)}`);
+      const r = await call<{ call: CallInfo | null; name: string; kind?: string; encrypted: boolean }>("GET", `/calls/rooms/${encodeURIComponent(this.room)}`);
       if (this.session !== asked) return;
       this.name = r.name;
+      this.kind = r.kind ?? "";
+      this.known = true;
       this.sealed = r.encrypted;
       this.info = r.call;
       if (this.session && (!r.call || !r.call.sessions.some((s) => s.session === this.session))) {
@@ -588,25 +798,24 @@ export class WebCall extends LitElement {
         this.hangUp();
       }
     } catch (e) {
-      this.error = e instanceof ApiError && e.status === 404 ? t(this.localize, "notFound") : String(e);
+      if (e instanceof ApiError && e.status === 404) {
+        this.error = t(this.localize, "notFound");
+        this.known = false;
+      } else this.error = String(e);
     }
   }
 
-  private async join(): Promise<void> {
+  /** Joins with what the lobby chose: its stream (camera or not), muted or not. */
+  private async join(e: CustomEvent<JoinRequest>): Promise<void> {
     this.joining = true;
     this.error = "";
+    const { stream, muted, devices } = e.detail;
+    this.local = stream;
+    this.devices = devices;
+    this.muted = muted;
+    this.camera = !!stream?.getVideoTracks().length;
+    this.noDevices = !stream;
     try {
-      try {
-        this.local = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 360 } });
-      } catch {
-        try {
-          this.local = await navigator.mediaDevices.getUserMedia({ audio: true });
-          this.camera = false;
-        } catch {
-          this.local = null;
-          this.noDevices = true;
-        }
-      }
       const r = await call<{ call: CallInfo; session: string; ice_servers?: RTCIceServer[] }>("POST", `/calls/rooms/${encodeURIComponent(this.room)}/join`);
       this.session = r.session;
       this.info = r.call;
@@ -718,25 +927,19 @@ export class WebCall extends LitElement {
 
   /** Who speaks: the loudness of each person's audio. */
   private watch(who: string, stream: MediaStream | null): void {
-    const track = stream?.getAudioTracks()[0];
-    if (!track) return;
+    if (!stream?.getAudioTracks().length) return;
     this.audio ??= new AudioContext();
-    const analyser = this.audio.createAnalyser();
-    analyser.fftSize = 512;
-    this.audio.createMediaStreamSource(new MediaStream([track])).connect(analyser);
+    const analyser = analyse(this.audio, stream);
+    if (!analyser) return;
     this.meters.set(who, analyser);
     if (this.meters.size === 1) {
       this.timers.push(
         window.setInterval(() => {
           const now = new Set<string>();
-          const buf = new Uint8Array(512);
-          for (const [k, a] of this.meters) {
-            a.getByteTimeDomainData(buf);
-            let sum = 0;
-            for (const v of buf) sum += (v - 128) * (v - 128);
-            if (Math.sqrt(sum / buf.length) > 6) now.add(k);
-          }
+          for (const [k, a] of this.meters) if (loudness(a) > SPEAKING) now.add(k);
           if ([...now].join() !== [...this.speaking].join()) this.speaking = now;
+          const other = [...now].find((k) => k !== "me");
+          if (other && other !== this.lastSpeaker) this.lastSpeaker = other;
         }, 250),
       );
     }
@@ -833,7 +1036,25 @@ export class WebCall extends LitElement {
     void this.report();
   }
 
-  private toggleCamera(): void {
+  private async toggleCamera(): Promise<void> {
+    const tracks = this.local?.getVideoTracks() ?? [];
+    if (!this.camera && !tracks.length) {
+      // Joined without a camera: start it now, on the same sender (no new
+      // negotiation, as with the screen).
+      try {
+        const got = await navigator.mediaDevices.getUserMedia({ video: cameraConstraints(this.devices.camera) });
+        const track = got.getVideoTracks()[0]!;
+        if (!this.session) {
+          track.stop();
+          return;
+        }
+        if (this.local) this.local.addTrack(track);
+        else this.local = got;
+        await this.senders.camera?.replaceTrack(track);
+      } catch {
+        return;
+      }
+    }
     this.camera = !this.camera;
     for (const t of this.local?.getVideoTracks() ?? []) t.enabled = this.camera;
     void this.report();
@@ -895,25 +1116,65 @@ export class WebCall extends LitElement {
     return this.info?.people[s.user]?.name ?? "";
   }
 
+  /** A person's name as the strip and the panels show it: "Olena Hrytsenko (you)". */
+  private shownName(s: SessionInfo): string {
+    const name = this.info?.people[s.user]?.name ?? "";
+    return s.session === this.session ? t(this.localize, "youSuffix", { name: name || t(this.localize, "you") }) : name;
+  }
+
+  /** The camera's track: the video track that is not the screen. */
+  private cameraOf(s: SessionInfo): MediaStreamTrack | undefined {
+    if (s.session === this.session) return this.local?.getVideoTracks()[0];
+    return [...(this.remotes.get(s.session)?.tracks.entries() ?? [])].find(([mid, t]) => t.kind === "video" && mid !== s.screen)?.[1];
+  }
+
+  private isSpeaking(s: SessionInfo): boolean {
+    return this.speaking.has(s.session === this.session ? "me" : s.session) && !s.muted;
+  }
+
   private tile(s: SessionInfo): TemplateResult {
-    const mine = s.session === this.session;
-    const remote = this.remotes.get(s.session);
-    const name = this.nameOf(s);
-    // The camera's track: the video track that is not the screen.
-    const cameraTrack = mine ? this.local?.getVideoTracks()[0] : [...(remote?.tracks.entries() ?? [])].find(([mid, t]) => t.kind === "video" && mid !== s.screen)?.[1];
-    const video = s.camera && cameraTrack ? new MediaStream([cameraTrack]) : null;
-    const speaking = this.speaking.has(mine ? "me" : s.session) && !s.muted;
-    const full = mine ? name : this.info?.people[s.user]?.name ?? "";
-    return html`<div class="tile ${speaking ? "speaking" : ""}" role="group" aria-label=${full}>
-      ${video ? html`<video autoplay playsinline muted .srcObject=${video}></video>` : html`<ortus-avatar class="avatar" aria-hidden="true" .style=${`background: ${tone(full)}`} .name=${full} .user=${s.user}></ortus-avatar>`}
-      <span class="name">${name}</span>
-      ${s.muted ? html`<span class="state">${t(this.localize, "muted")}</span>` : nothing}
-      ${s.hand
-        ? html`<span class="hand" role="img" aria-label=${t(this.localize, "handRaised")}
-            ><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 11V6a2 2 0 0 0-4 0v5M14 10V4a2 2 0 0 0-4 0v6M10 10.5V6a2 2 0 0 0-4 0v8" /><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" /></svg
-          ></span>`
+    const track = s.camera ? this.cameraOf(s) : undefined;
+    const speaking = this.isSpeaking(s);
+    const full = this.shownName(s);
+    // Short in the strip: "Olena (you)".
+    const own = this.info?.people[s.user]?.name ?? "";
+    const label = s.session === this.session && own ? t(this.localize, "youSuffix", { name: own.split(/\s+/)[0] || own }) : full;
+    return html`<li>
+      <div class="tile ${speaking ? "speaking" : ""} ${track ? "video" : ""}" role="group" aria-label=${full}>
+        ${track
+          ? html`<video autoplay playsinline muted .srcObject=${streamOf(track)}></video>`
+          : html`<ortus-avatar class="avatar ${tone(full)}" aria-hidden="true" size="40" radius="20" .name=${this.info?.people[s.user]?.name ?? full} .user=${s.user}></ortus-avatar>`}
+        <span class="label">
+          <span class="name" dir="auto">${label}</span>
+          ${s.muted
+            ? html`<span class="state">${icons.micOff}${t(this.localize, "muted")}</span>`
+            : speaking
+              ? html`<span class="state">${t(this.localize, "speaking")}</span>`
+              : nothing}
+        </span>
+        ${s.hand ? html`<span class="hand" role="img" aria-label=${t(this.localize, "handRaised")}>${icons.hand}</span>` : nothing}
+      </div>
+    </li>`;
+  }
+
+  /** The strip under the stage: oneself first, at most six places ("+3 more" opens People). */
+  private strip(sessions: SessionInfo[]): TemplateResult {
+    const mine = sessions.filter((s) => s.session === this.session);
+    const ordered = [...mine, ...sessions.filter((s) => s.session !== this.session)];
+    const shown = ordered.length > 6 ? ordered.slice(0, 5) : ordered;
+    const rest = ordered.length - shown.length;
+    return html`<ul class="strip" aria-label=${t(this.localize, "participants")}>
+      ${shown.map((s) => this.tile(s))}
+      ${rest > 0
+        ? html`<li><button class="more" aria-label=${t(this.localize, "peopleCount", { count: ordered.length })} @click=${() => (this.panel = "people")}>${t(this.localize, "moreCount", { count: rest })}</button></li>`
         : nothing}
-    </div>`;
+    </ul>`;
+  }
+
+  /** Who the stage shows when nothing is shared: the last one to speak (oneself when alone). */
+  private speakerOnStage(sessions: SessionInfo[]): SessionInfo | undefined {
+    const others = sessions.filter((s) => s.session !== this.session);
+    return others.find((s) => s.session === this.lastSpeaker) ?? others[0] ?? sessions.find((s) => s.session === this.session);
   }
 
   private stage(): TemplateResult {
@@ -921,24 +1182,33 @@ export class WebCall extends LitElement {
     if (presentingDoc?.doc) {
       this.loadDocs();
       const mine = presentingDoc.session === this.session;
-      return html`<div class="stage-head">${t(this.localize, "presenting", { who: mine ? t(this.localize, "you") : this.nameOf(presentingDoc) })}</div>
+      return html`<span class="stage-label">${t(this.localize, "presenting", { who: mine ? t(this.localize, "you") : this.nameOf(presentingDoc) })}</span>
         <div class="stage-doc">${this.docsReady ? html`<ortus-docs-editor embedded doc=${presentingDoc.doc}></ortus-docs-editor>` : nothing}</div>`;
     }
     const presenter = this.info?.sessions.find((s) => s.screen);
     if (presenter) {
       const mine = presenter.session === this.session;
       const track = mine ? this.screenStream?.getVideoTracks()[0] : this.remotes.get(presenter.session)?.tracks.get(presenter.screen!);
-      return html`<div class="stage-head">${t(this.localize, "presenting", { who: mine ? t(this.localize, "you") : this.nameOf(presenter) })}</div>
-        <div class="stage-body">${track ? html`<video class="screen" autoplay playsinline muted .srcObject=${new MediaStream([track])}></video>` : nothing}</div>`;
+      return html`<span class="stage-label">${t(this.localize, "presenting", { who: mine ? t(this.localize, "you") : this.nameOf(presenter) })}</span>
+        <div class="stage-body">${track ? html`<video class="screen" autoplay playsinline muted .srcObject=${streamOf(track)}></video>` : nothing}</div>`;
     }
-    return html`<div class="stage-body"><p class="empty"><strong>${t(this.localize, "nothingShown")}</strong>${t(this.localize, "nothingShownHint")}</p></div>`;
+    const speaker = this.speakerOnStage(this.info?.sessions ?? []);
+    if (!speaker) return html`<div class="stage-body"></div>`;
+    const track = speaker.camera ? this.cameraOf(speaker) : undefined;
+    const name = this.shownName(speaker);
+    return html`<span class="stage-label" dir="auto">${name}</span>
+      <div class="stage-body">
+        ${track
+          ? html`<video class="camera" autoplay playsinline muted .srcObject=${streamOf(track)}></video>`
+          : html`<ortus-avatar class="avatar ${tone(name)}" aria-hidden="true" size="120" radius="60" .name=${this.info?.people[speaker.user]?.name ?? name} .user=${speaker.user}></ortus-avatar>`}
+      </div>`;
   }
 
   private notesPanel(): TemplateResult {
     const info = this.info;
     if (!info) return html``;
     const name = (user: string): string => info.people[user]?.name ?? "";
-    const when = (ms: number): string => new Date(ms).toLocaleTimeString(document.documentElement.lang || undefined, { hour: "2-digit", minute: "2-digit" });
+    const when = (ms: number): string => timeOfDay(ms, document.documentElement.lang);
     return html`<section class="notes" aria-label=${t(this.localize, "liveNotes")}>
       <h3>${t(this.localize, "liveNotes")}</h3>
       <div class="lines">${info.notes.map((n) => html`<p><strong>${name(n.user)}:</strong> ${n.text}</p>`)}</div>
@@ -958,51 +1228,117 @@ export class WebCall extends LitElement {
     </section>`;
   }
 
+  private peoplePanel(sessions: SessionInfo[]): TemplateResult {
+    return html`<ul class="people">
+      ${sessions.map((s) => {
+        const full = this.shownName(s);
+        return html`<li>
+          <ortus-avatar class="avatar ${tone(full)}" aria-hidden="true" size="32" radius="16" .name=${this.info?.people[s.user]?.name ?? full} .user=${s.user}></ortus-avatar>
+          <span class="who" dir="auto">${full}</span>
+          <span class="flags">
+            ${s.hand ? html`<span class="flag hand">${t(this.localize, "handRaised")}</span>` : nothing}
+            ${this.isSpeaking(s) ? html`<span class="flag">${t(this.localize, "speaking")}</span>` : nothing}
+            ${s.muted ? html`<span class="flag">${t(this.localize, "muted")}</span>` : nothing}
+            ${s.camera ? nothing : html`<span class="flag">${t(this.localize, "cameraOffState")}</span>`}
+          </span>
+        </li>`;
+      })}
+    </ul>`;
+  }
+
+  private panelView(sessions: SessionInfo[]): TemplateResult {
+    const panel = this.panel!;
+    const heading = panel === "chat" ? t(this.localize, "chatTitle") : panel === "people" ? t(this.localize, "peopleCount", { count: sessions.length }) : t(this.localize, "notes");
+    return html`<aside class="panel" aria-labelledby="panel-heading">
+      <div class="panel-head">
+        <h2 id="panel-heading">${heading}</h2>
+        <button aria-label=${t(this.localize, "close")} title=${t(this.localize, "close")} @click=${this.closePanel}>${icons.close}</button>
+      </div>
+      ${panel === "chat" ? html`<ortus-call-chat .room=${this.room}></ortus-call-chat>` : panel === "people" ? this.peoplePanel(sessions) : this.notesPanel()}
+    </aside>`;
+  }
+
+  /** Closing a panel: focus goes back to the control that opens it. */
+  private async closePanel(): Promise<void> {
+    const panel = this.panel;
+    this.panel = null;
+    await this.updateComplete;
+    this.renderRoot.querySelector<HTMLElement>(`.controls [data-panel="${panel}"]`)?.focus();
+  }
+
+  private openPanel(panel: "chat" | "people" | "notes"): void {
+    this.panel = this.panel === panel ? null : panel;
+  }
+
+  /** The room's name as its people know it (an event's room by the event's title). */
+  private heading(): string {
+    if (this.event) return this.event.summary;
+    return this.kind === "channel" ? `# ${this.name}` : this.name;
+  }
+
+  /** "15:00 – 15:45 · starts in 3 minutes", for an event's room. */
+  private whenLine(): string {
+    const e = this.event;
+    if (!e) return "";
+    const lang = this.localize.lang;
+    const span = e.end ? `${timeOfDay(e.start, lang)} – ${timeOfDay(e.end, lang)}` : timeOfDay(e.start, lang);
+    const minutes = Math.round((e.start - Date.now()) / 60_000);
+    const rtf = new Intl.RelativeTimeFormat(lang, { numeric: "auto" });
+    const relative = Math.abs(minutes) >= 60 ? rtf.format(Math.round(minutes / 60), "hour") : rtf.format(minutes, "minute");
+    return `${span} · ${t(this.localize, minutes > 0 ? "startsIn" : "startedAgo", { when: relative })}`;
+  }
+
   override render(): TemplateResult {
     void this.version;
     const sessions = this.info?.sessions ?? [];
-    const audios = [...this.remotes.entries()].flatMap(([session, r]) => [...r.tracks.values()].filter((t) => t.kind === "audio").map((t) => html`<audio autoplay .srcObject=${new MediaStream([t])} data-session=${session}></audio>`));
-    return html`
-      <header>
-        <a href=${`/chat?room=${encodeURIComponent(this.room)}`} aria-label=${t(this.localize, "backToChannel")}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg></a>
-        <strong>${t(this.localize, "call", { room: `# ${this.name}` })}</strong>
-        ${sessions.length ? html`<span class="count">${t(this.localize, "inCall", { count: sessions.length })}</span>` : nothing}
-      </header>
-      ${this.session
-        ? html`<div class="body">
-              <section class="stage" aria-label=${t(this.localize, "shareScreen")}>${this.stage()}</section>
-              <aside aria-label=${t(this.localize, "participants")}><div class="tiles">${sessions.map((s) => this.tile(s))}</div>
-                ${this.notesPanel()}
-                ${this.noDevices ? html`<p class="note">${t(this.localize, "noDevices")}</p>` : nothing}
-                ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
-              </aside>
-            </div>
-            <div class="controls">
-              <div class="bar" role="toolbar">
-                <!-- The label says what a press does; no pressed state on top of it. -->
-                <button @click=${this.toggleMute}>${t(this.localize, this.muted ? "unmute" : "mute")}</button>
-                <button @click=${this.toggleCamera}>${t(this.localize, this.camera ? "camera" : "cameraOn")}</button>
-                <button aria-pressed=${this.sharing || this.mine()?.doc ? "true" : "false"} @click=${this.share}>${t(this.localize, this.sharing ? "stopSharing" : this.mine()?.doc ? "stopPresenting" : "shareScreen")}</button>
-                <button @click=${this.toggleHand}>${t(this.localize, this.hand ? "lowerHand" : "raiseHand")}</button>
-                <button class="leave" @click=${this.leave}>${t(this.localize, "leave")}</button>
-              </div>
-            </div>
-            ${audios}
-            ${this.choosing
-              ? html`<dialog class="modal" aria-label=${t(this.localize, "presentWhat")} @close=${() => (this.choosing = null)}>
-                  <h2>${t(this.localize, "presentWhat")}</h2>
-                  <button class="choice" @click=${() => ((this.choosing = null), void this.toggleScreen())}>${t(this.localize, "yourScreen")}</button>
-                  ${this.choosing.map((d) => html`<button class="choice" @click=${() => this.present(d.id)}>${d.name}</button>`)}
-                  <button class="cancel" @click=${() => (this.choosing = null)}>${t(this.localize, "cancel")}</button>
-                </dialog>`
-              : nothing}`
-        : html`<div class="join">
-            ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
-            ${this.sealed ? html`<p class="note">${t(this.localize, "notInSealed")}</p>` : nothing}
-            ${this.room && !this.error.length && !this.sealed
-              ? html`<button ?disabled=${this.joining} @click=${this.join}>${this.joining ? t(this.localize, "joining") : t(this.localize, sessions.length ? "joinCall" : "startCall")}</button>`
-              : nothing}
-          </div>`}
-    `;
+    if (!this.session) {
+      const inside = [...new Map(sessions.map((s) => [s.user, { id: s.user, name: this.info?.people[s.user]?.name ?? "" }])).values()];
+      return html`<ortus-call-lobby
+        .room=${this.room}
+        .heading=${this.heading()}
+        .when=${this.whenLine()}
+        .inside=${inside}
+        .ready=${this.known && !this.sealed}
+        .busy=${this.joining}
+        .error=${this.error}
+        .notice=${this.sealed ? t(this.localize, "notInSealed") : ""}
+        @join=${this.join}
+      ></ortus-call-lobby>`;
+    }
+    const audios = [...this.remotes.entries()].flatMap(([session, r]) => [...r.tracks.values()].filter((t) => t.kind === "audio").map((t) => html`<audio autoplay .srcObject=${streamOf(t)} data-session=${session}></audio>`));
+    const sharing = this.sharing || !!this.mine()?.doc;
+    const presenting = sessions.find((s) => s.doc || s.screen);
+    return html`<div class="call ${this.panel ? "with-panel" : ""}">
+        <header>
+          <a href=${`/chat?room=${encodeURIComponent(this.room)}`} aria-label=${t(this.localize, "backToChannel")}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg></a>
+          <h1 dir="auto">${this.heading()}</h1>
+          <span class="timer" role="timer"></span>
+          ${sessions.length ? html`<span class="count">${t(this.localize, "inCall", { count: sessions.length })}</span>` : nothing}
+        </header>
+        <section class="stage" aria-label=${presenting ? t(this.localize, "presenting", { who: presenting.session === this.session ? t(this.localize, "you") : this.nameOf(presenting) }) : t(this.localize, "mainStage")}>${this.stage()}</section>
+        ${this.strip(sessions)}
+        <div class="msg">${this.noDevices ? html`<p class="note">${t(this.localize, "noDevices")}</p>` : nothing}${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}</div>
+        <div class="controls" role="toolbar" aria-label=${t(this.localize, "callControls")}>
+          <!-- The label says what a press does; no pressed state on top of it. -->
+          <button class=${this.muted ? "is-off" : ""} aria-label=${t(this.localize, this.muted ? "unmute" : "mute")} title=${t(this.localize, this.muted ? "unmute" : "mute")} @click=${this.toggleMute}>${this.muted ? icons.micOff : icons.mic}</button>
+          <button class=${this.camera ? "" : "is-off"} aria-label=${t(this.localize, this.camera ? "cameraOff" : "cameraOn")} title=${t(this.localize, this.camera ? "cameraOff" : "cameraOn")} @click=${this.toggleCamera}>${this.camera ? icons.camera : icons.cameraOff}</button>
+          <button aria-pressed=${sharing ? "true" : "false"} aria-label=${t(this.localize, this.sharing ? "stopSharing" : this.mine()?.doc ? "stopPresenting" : "shareScreen")} title=${t(this.localize, this.sharing ? "stopSharing" : this.mine()?.doc ? "stopPresenting" : "shareScreen")} @click=${this.share}>${icons.screen}</button>
+          <button class=${this.hand ? "on" : ""} aria-label=${t(this.localize, this.hand ? "lowerHand" : "raiseHand")} title=${t(this.localize, this.hand ? "lowerHand" : "raiseHand")} @click=${this.toggleHand}>${icons.hand}</button>
+          <button aria-pressed=${this.panel === "chat" ? "true" : "false"} aria-label=${t(this.localize, "chat")} title=${t(this.localize, "chat")} data-panel="chat" @click=${() => this.openPanel("chat")}>${icons.chat}</button>
+          <button aria-pressed=${this.panel === "people" ? "true" : "false"} aria-label=${t(this.localize, "peopleCount", { count: sessions.length })} title=${t(this.localize, "people")} data-panel="people" @click=${() => this.openPanel("people")}>${icons.people}<span class="badge" aria-hidden="true">${sessions.length}</span></button>
+          <button aria-pressed=${this.panel === "notes" ? "true" : "false"} aria-label=${t(this.localize, "notes")} title=${t(this.localize, "notes")} data-panel="notes" @click=${() => this.openPanel("notes")}>${icons.notes}</button>
+          <button class="leave" @click=${this.leave}>${t(this.localize, "leave")}</button>
+        </div>
+        ${this.panel ? this.panelView(sessions) : nothing}
+      </div>
+      ${audios}
+      ${this.choosing
+        ? html`<dialog class="modal" aria-label=${t(this.localize, "presentWhat")} @close=${() => (this.choosing = null)}>
+            <h2>${t(this.localize, "presentWhat")}</h2>
+            <button class="choice" @click=${() => ((this.choosing = null), void this.toggleScreen())}>${t(this.localize, "yourScreen")}</button>
+            ${this.choosing.map((d) => html`<button class="choice" @click=${() => this.present(d.id)}>${d.name}</button>`)}
+            <button class="cancel" @click=${() => (this.choosing = null)}>${t(this.localize, "cancel")}</button>
+          </dialog>`
+        : nothing}`;
   }
 }

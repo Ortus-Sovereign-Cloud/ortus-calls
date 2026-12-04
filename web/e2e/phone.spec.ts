@@ -13,7 +13,7 @@ test("on a phone the calls page lists a call, and the call fills the screen with
   const room = `phone-check-${Date.now()}`;
   await page.goto(`/calls?room=${room}`);
   const olena = page.locator("ortus-call");
-  await olena.getByRole("button", { name: en.startCall }).click();
+  await olena.getByRole("button", { name: en.joinNow }).click();
   const leave = olena.getByRole("button", { name: en.leave });
   await expect(leave).toBeVisible();
   await fitsTheScreen(page);
@@ -36,6 +36,21 @@ test("on a phone the calls page lists a call, and the call fills the screen with
   await expect(olena.getByRole("link", { name: en.backToChannel })).toBeVisible();
   await page.screenshot({ path: "test-results/phone-call.png" });
 
+  // A panel takes the stage's place, between the header and the controls.
+  await olena.getByRole("button", { name: en.peopleCount.replace("{count}", "1") }).click();
+  const people = olena.getByRole("complementary", { name: en.peopleCount.replace("{count}", "1") });
+  await expect(people).toBeVisible();
+  await expect(olena.locator("section.stage")).toBeHidden();
+  const panel = (await people.boundingBox())!;
+  expect(panel.x).toBeGreaterThanOrEqual(0);
+  expect(panel.x + panel.width).toBeLessThanOrEqual(390);
+  expect(panel.y + panel.height).toBeLessThanOrEqual((await olena.getByRole("toolbar").boundingBox())!.y);
+  const close = people.getByRole("button", { name: en.close });
+  expect((await close.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await fitsTheScreen(page);
+  await close.click();
+  await expect(olena.locator("section.stage")).toBeVisible();
+
   // The calls page in another tab of hers: the call, to join.
   const other = await (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage();
   await other.goto("/calls");
@@ -47,10 +62,15 @@ test("on a phone the calls page lists a call, and the call fills the screen with
   await fitsTheScreen(other);
   await other.screenshot({ path: "test-results/phone-calls.png" });
 
-  // Into the call and back to the list.
+  // Into the call's lobby (fits the screen, its buttons big enough) and back to the list.
   await join.click();
-  await expect(other.locator("ortus-call").getByRole("button", { name: en.joinCall })).toBeVisible();
+  const lobby = other.locator("ortus-call-lobby");
+  await expect(lobby.getByRole("button", { name: en.joinNow })).toBeVisible();
+  await expect(lobby.getByLabel(en.cameraPreview)).toBeVisible();
+  for (const button of await lobby.getByRole("button").all()) expect((await button.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  for (const select of await lobby.getByRole("combobox").all()) expect((await select.boundingBox())!.height).toBeGreaterThanOrEqual(44);
   await fitsTheScreen(other);
+  await other.screenshot({ path: "test-results/phone-lobby.png" });
   await other.goBack();
   await expect(join).toBeVisible();
 

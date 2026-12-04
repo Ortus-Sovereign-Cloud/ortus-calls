@@ -29,12 +29,12 @@ test("two people meet in a room's call", async ({ page, browser }) => {
 
   await page.goto(`/calls?room=${room}`);
   const olena = page.locator("ortus-call");
-  await olena.getByRole("button", { name: en.startCall }).click();
+  await olena.getByRole("button", { name: en.joinNow }).click();
   await expect(olena.getByRole("button", { name: en.leave })).toBeVisible();
 
   await marek.goto(`/calls?room=${room}`);
   const his = marek.locator("ortus-call");
-  await his.getByRole("button", { name: en.joinCall }).click();
+  await his.getByRole("button", { name: en.joinNow }).click();
   await expect(his.getByText(en.inCall.other.replace("{count}", "2"))).toBeVisible();
 
   // Each sees the other's camera through the media node.
@@ -49,7 +49,9 @@ test("two people meet in a room's call", async ({ page, browser }) => {
   await expect(hers.getByText(en.muted)).toBeVisible({ timeout: 15_000 });
   await expect(hers.getByRole("img", { name: en.handRaised })).toBeVisible();
 
-  // A live note from Olena reaches Marek.
+  // A live note from Olena reaches Marek (both have the Notes panel open).
+  await olena.getByRole("button", { name: en.notes }).click();
+  await his.getByRole("button", { name: en.notes }).click();
   await olena.getByLabel(en.addNote).fill("District 4 is at 92%, we need the school by tonight.");
   await olena.getByLabel(en.addNote).press("Enter");
   await expect(his.getByText("District 4 is at 92%, we need the school by tonight.")).toBeVisible({ timeout: 15_000 });
@@ -63,7 +65,7 @@ test("two people meet in a room's call", async ({ page, browser }) => {
   // heartbeat runs out), and after joining again he shows once.
   await marek.reload();
   await expect(olena.getByText(en.inCall.one.replace("{count}", "1"))).toBeVisible({ timeout: 8_000 });
-  await his.getByRole("button", { name: en.joinCall }).click();
+  await his.getByRole("button", { name: en.joinNow }).click();
   await expect(his.getByText(en.inCall.other.replace("{count}", "2"))).toBeVisible();
   await expect(olena.getByRole("group", { name: "Marek Nowak" })).toHaveCount(1);
   await expect(olena.getByText(en.inCall.other.replace("{count}", "2"))).toBeVisible({ timeout: 8_000 });
